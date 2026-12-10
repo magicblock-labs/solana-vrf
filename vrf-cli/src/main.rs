@@ -108,8 +108,8 @@ async fn main() -> Result<()> {
     println!("Using signer: {}", signer.pubkey());
     println!("Rpc: {}", args.rpc_url);
 
-    let compute_budget_ix = ComputeBudgetInstruction::set_compute_unit_limit(200_000);
-    let blockhash = rpc_client.get_latest_blockhash()?;
+    let mut step_offset = 0usize;
+    let mut expected_queue = None;
 
     let instructions = match &args.command {
         Commands::Initialize {} => {
@@ -137,7 +137,26 @@ async fn main() -> Result<()> {
         } => {
             let identity = Pubkey::from_str(identity)?;
             println!("Initializing oracle queue for identity: {identity} with index: {index}");
-            initialize_oracle_queue(signer.pubkey(), identity, *index, *bytes_to_allocate).to_vec()
+            let queue = oracle_queue_pda(&identity, *index).0;
+            let target = bytes_to_allocate.unwrap_or(9500) as usize;
+            let mut ixs =
+                initialize_oracle_queue(signer.pubkey(), identity, *index, *bytes_to_allocate);
+            if let Some(account) = rpc_client
+                .get_account_with_commitment(&queue, CommitmentConfig::confirmed())?
+                .value
+            {
+                if account.data.iter().take(8).any(|&b| b != 0) {
+                    anyhow::bail!("Oracle queue {queue} is already initialized");
+                }
+                let remaining = target
+                    .saturating_sub(account.data.len())
+                    .div_ceil(10_240)
+                    .max(1);
+                step_offset = ixs.len().saturating_sub(remaining);
+                ixs.truncate(remaining);
+            }
+            expected_queue = Some((queue, target));
+            ixs
         }
         Commands::DelegateOracleQueue { queue } => {
             let queue = Pubkey::from_str(queue)?;
@@ -195,14 +214,30 @@ async fn main() -> Result<()> {
         }
     };
 
-    let mut ixs = Vec::with_capacity(1 + instructions.len());
-    ixs.push(compute_budget_ix);
-    ixs.extend_from_slice(&instructions);
-    let transaction =
-        Transaction::new_signed_with_payer(&ixs, Some(&signer.pubkey()), &[&signer], blockhash);
+    // Distinct CU limit per chunk prevents duplicate signatures on reused blockhashes.
+    for (i, ix) in instructions.into_iter().enumerate() {
+        let cu_limit = 1_400_000u32.saturating_sub((step_offset + i) as u32);
+        let compute_budget_ix = ComputeBudgetInstruction::set_compute_unit_limit(cu_limit);
+        let transaction = Transaction::new_signed_with_payer(
+            &[compute_budget_ix, ix],
+            Some(&signer.pubkey()),
+            &[&signer],
+            rpc_client.get_latest_blockhash()?,
+        );
+        let signature = rpc_client.send_and_confirm_transaction(&transaction)?;
+        println!("Transaction signature: {signature}");
+    }
 
-    let signature = rpc_client.send_and_confirm_transaction(&transaction)?;
-    println!("Transaction signature: {signature}");
+    if let Some((queue, target_size)) = expected_queue {
+        let account = rpc_client.get_account(&queue)?;
+        Queue::try_from_bytes(&account.data)?;
+        if account.data.len() != target_size {
+            anyhow::bail!(
+                "Oracle queue {queue} size mismatch: expected {target_size}, got {}",
+                account.data.len()
+            );
+        }
+    }
 
     Ok(())
 }

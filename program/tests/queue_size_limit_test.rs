@@ -4,6 +4,7 @@
 //! `target_size` must be rejected with `QueueSizeTooLarge`, while a valid
 //! size must still initialize the queue correctly.
 
+use solana_compute_budget_interface::ComputeBudgetInstruction;
 use solana_curve25519::ristretto::PodRistrettoPoint;
 use solana_program_test::{processor, ProgramTest};
 use solana_sdk::account::Account;
@@ -129,4 +130,73 @@ async fn queue_size_is_capped_at_max() {
         open_queues: 1,
     };
     assert_eq!(&oracle_account.data[8..], expected.to_bytes());
+
+    let unregistered = Keypair::new();
+    let ixs = initialize_oracle_queue(
+        context.payer.pubkey(),
+        unregistered.pubkey(),
+        0,
+        Some(30_000),
+    );
+    let blockhash = banks.get_latest_blockhash().await.unwrap();
+    let tx = Transaction::new_signed_with_payer(
+        &[ixs[0].clone()],
+        Some(&context.payer.pubkey()),
+        &[&context.payer, &unregistered],
+        blockhash,
+    );
+    assert!(banks.process_transaction(tx).await.is_err());
+    let (unregistered_queue, _) = oracle_queue_pda(&unregistered.pubkey(), 0);
+    assert!(banks
+        .get_account(unregistered_queue)
+        .await
+        .unwrap()
+        .is_none());
+
+    let max_ixs = initialize_oracle_queue(
+        context.payer.pubkey(),
+        oracle_keypair.pubkey(),
+        2,
+        Some(MAX_QUEUE_ACCOUNT_SIZE),
+    );
+    assert_eq!(max_ixs.len(), 52);
+    for (step, ix) in max_ixs.iter().enumerate() {
+        let budget = ComputeBudgetInstruction::set_compute_unit_limit(200_000 + step as u32);
+        let blockhash = banks.get_latest_blockhash().await.unwrap();
+        let tx = Transaction::new_signed_with_payer(
+            &[budget, ix.clone()],
+            Some(&context.payer.pubkey()),
+            &[&context.payer, &oracle_keypair],
+            blockhash,
+        );
+        banks
+            .process_transaction(tx)
+            .await
+            .unwrap_or_else(|e| panic!("max queue init failed at step {step}: {e}"));
+    }
+    let (max_queue_addr, _) = oracle_queue_pda(&oracle_keypair.pubkey(), 2);
+    let max_queue = banks.get_account(max_queue_addr).await.unwrap().unwrap();
+    assert_eq!(max_queue.data.len(), MAX_QUEUE_ACCOUNT_SIZE as usize);
+    let max_header = Queue::try_from_bytes(&max_queue.data).unwrap();
+    assert_eq!(max_header.index, 2);
+    assert_eq!(max_header.len(), 0);
+
+    let blockhash = banks.get_latest_blockhash().await.unwrap();
+    let reinit_tx = Transaction::new_signed_with_payer(
+        &[max_ixs[0].clone()],
+        Some(&context.payer.pubkey()),
+        &[&context.payer, &oracle_keypair],
+        blockhash,
+    );
+    assert_eq!(
+        banks
+            .process_transaction(reinit_tx)
+            .await
+            .unwrap_err()
+            .unwrap(),
+        solana_sdk::transaction::TransactionError::InstructionError(
+            0,
+            solana_program::instruction::InstructionError::AccountAlreadyInitialized,
+        )
+    );
 }
