@@ -136,13 +136,15 @@ pub struct QueueAccount<'a> {
 #[derive(Clone, Copy)]
 struct ReusableSpan {
     item_pos: usize,
+    span_len: usize,
     logical_index: usize,
 }
 
 #[derive(Clone, Copy)]
 struct QueueScan {
     last_used_end_aligned: usize,
-    reusable_span: Option<ReusableSpan>,
+    exact_hole: Option<ReusableSpan>,
+    coalesced_span: Option<ReusableSpan>,
 }
 
 #[derive(Clone, Copy)]
@@ -254,25 +256,60 @@ impl<'a> QueueAccount<'a> {
         None
     }
 
+    fn free_span_item(span: usize) -> Option<QueueItem> {
+        let payload = span.checked_sub(size_of::<QueueItem>())?;
+        let metas_len = u16::try_from(payload / size_of::<CompactAccountMeta>()).ok()?;
+        let args_len = (payload % size_of::<CompactAccountMeta>()) as u16;
+        Some(QueueItem {
+            metas_len,
+            args_len,
+            ..QueueItem::default()
+        })
+    }
+
     fn scan_for_reusable_span(&self, required_span: usize) -> QueueScan {
         let mut last_used_end_aligned = Self::items_start();
-        let mut reusable_span = None;
+        let mut exact_hole: Option<ReusableSpan> = None;
+        let mut coalesced_span: Option<ReusableSpan> = None;
+        let mut free_run_start: Option<usize> = None;
+        let mut run_fit: Option<ReusableSpan> = None;
 
         self.scan_items(|logical_index, item_pos, next, item| {
             if item.used == 1 {
+                if let Some(fit) = run_fit.take() {
+                    if coalesced_span.is_none_or(|b| fit.span_len < b.span_len) {
+                        coalesced_span = Some(fit);
+                    }
+                }
+                free_run_start = None;
                 last_used_end_aligned = next;
-            } else if reusable_span.is_none() && next - item_pos == required_span {
-                reusable_span = Some(ReusableSpan {
-                    item_pos,
-                    logical_index,
-                });
+            } else {
+                if exact_hole.is_none() && next - item_pos == required_span {
+                    exact_hole = Some(ReusableSpan {
+                        item_pos,
+                        span_len: required_span,
+                        logical_index,
+                    });
+                }
+                let run_start = *free_run_start.get_or_insert(item_pos);
+                let run_span = next - run_start;
+                if run_span == required_span
+                    || Self::free_span_item(run_span.saturating_sub(required_span)).is_some()
+                {
+                    run_fit = Some(ReusableSpan {
+                        item_pos: run_start,
+                        span_len: run_span,
+                        logical_index,
+                    });
+                }
             }
             None::<()>
         });
 
         QueueScan {
             last_used_end_aligned,
-            reusable_span,
+            exact_hole,
+            coalesced_span,
         }
     }
 
@@ -388,20 +425,32 @@ impl<'a> QueueAccount<'a> {
             self.header.cursor = scan.last_used_end_aligned as u32;
         }
 
-        if let Some(span) = scan.reusable_span {
-            if span.item_pos < self.header.cursor as usize {
-                let mut item = *base_item;
-                item.id = id_from_pos(span.item_pos as u32);
-                self.write_item_at(span.item_pos, &item, discriminator, metas, args)?;
-                self.header.item_count = self.header.item_count.saturating_add(1);
-                return Ok(span.logical_index);
+        let limit = core::cmp::min(self.acc.len(), self.header.cursor as usize);
+        let aligned = Self::align_up(self.header.cursor as usize);
+        let tail_fits = aligned.saturating_add(layout.total_needed) <= self.acc.len();
+        let in_bounds = |s: &ReusableSpan| s.item_pos.saturating_add(s.span_len) <= limit;
+        let reuse = scan
+            .exact_hole
+            .filter(in_bounds)
+            .or(scan.coalesced_span.filter(|s| !tail_fits && in_bounds(s)));
+        if let Some(span) = reuse {
+            let mut item = *base_item;
+            item.id = id_from_pos(span.item_pos as u32);
+            self.write_item_at(span.item_pos, &item, discriminator, metas, args)?;
+            if let Some(free_item) =
+                Self::free_span_item(span.span_len.saturating_sub(layout.required_span))
+            {
+                let free_pos = span.item_pos + layout.required_span;
+                Self::write_item_unaligned(
+                    &mut self.acc[free_pos..free_pos + size_of::<QueueItem>()],
+                    &free_item,
+                );
             }
+            self.header.item_count = self.header.item_count.saturating_add(1);
+            return Ok(span.logical_index);
         }
 
-        // `aligned` is where the item will start (cursor may have been advanced
-        // already). Ensure we have enough room before mutating any state.
-        let aligned = Self::align_up(self.header.cursor as usize);
-        if aligned.saturating_add(layout.total_needed) > self.acc.len() {
+        if !tail_fits {
             return Err(ProgramError::AccountDataTooSmall);
         }
 
@@ -857,5 +906,106 @@ mod tests {
         assert_eq!(removed, 0);
         assert_eq!(queue.len(), 3);
         assert_eq!(queue.header.cursor, cursor_before);
+    }
+
+    fn queue_buf(size: usize) -> Vec<u8> {
+        let mut data = vec![0u8; size];
+        data[..8].copy_from_slice(&AccountDiscriminator::Queue.to_bytes());
+        data
+    }
+
+    #[test]
+    fn add_item_coalesces_and_splits_free_spans() {
+        let mut data = queue_buf(30_000);
+        let mut queue = QueueAccount::load(&mut data).unwrap();
+
+        let max_metas = [CompactAccountMeta {
+            pubkey: [2; 32],
+            is_writable: 1,
+        }; MAX_CALLBACK_ACCOUNTS];
+        for i in 0..20u8 {
+            queue
+                .add_item(&test_item(i), &[1u8; 8], &max_metas, &[3u8; 512])
+                .unwrap();
+        }
+        queue
+            .add_item(&test_item(50), &[], &max_metas[..19], &[4u8; 101])
+            .unwrap();
+        queue.add_item(&test_item(98), &[], &[], &[]).unwrap();
+        queue.add_item(&test_item(99), &[], &[], &[]).unwrap();
+        let pinned = queue.header.cursor;
+        assert_eq!(pinned as usize, queue.acc.len());
+
+        queue.remove_items_matching(|it| it.id[0] != 99, |_| {});
+        let v_disc = [7u8; 8];
+        let v_metas = [max_metas[0]];
+        let idx_a = queue
+            .add_item(&test_item(200), &v_disc, &v_metas, &[9u8; 7])
+            .unwrap();
+        let idx_b = queue
+            .add_item(&test_item(201), &v_disc, &v_metas, &[10u8; 100])
+            .unwrap();
+        assert_eq!(
+            (idx_a, idx_b, queue.len(), queue.header.cursor),
+            (0, 1, 3, pinned)
+        );
+        assert_eq!(
+            queue.get_item_by_index(0).unwrap().callback_args(queue.acc),
+            &[9u8; 7]
+        );
+        assert_eq!(
+            queue.get_item_by_index(1).unwrap().callback_args(queue.acc),
+            &[10u8; 100]
+        );
+        assert_eq!(queue.get_item_by_index(2).unwrap().id, [99; 32]);
+
+        queue.remove_item(2).unwrap();
+        assert_eq!(
+            queue.header.cursor as usize,
+            QueueAccount::items_start() + 144 + 240
+        );
+    }
+
+    #[test]
+    fn add_item_merges_exact_and_skips_unsplittable_holes() {
+        let min = size_of::<QueueItem>();
+        let mut data = queue_buf(8 + QueueAccount::items_start() + min * 3);
+        let mut queue = QueueAccount::load(&mut data).unwrap();
+
+        for i in 0..3u8 {
+            queue.add_item(&test_item(i), &[], &[], &[]).unwrap();
+        }
+        queue.remove_items_matching(|it| it.id[0] < 2, |_| {});
+        assert_eq!(
+            queue
+                .add_item(&test_item(10), &[], &[], &[5u8; 96])
+                .unwrap(),
+            0
+        );
+        assert_eq!(queue.get_item_by_index(1).unwrap().id, [2; 32]);
+
+        queue.remove_item(0).unwrap();
+        assert_eq!(
+            queue.add_item(&test_item(11), &[], &[], &[6u8; 48]),
+            Err(ProgramError::AccountDataTooSmall)
+        );
+        assert_eq!(queue.get_item_by_index(0).unwrap().id, [2; 32]);
+    }
+
+    #[test]
+    fn add_item_prefers_exact_hole_over_splitting() {
+        let min = size_of::<QueueItem>();
+        let mut data = queue_buf(8 + QueueAccount::items_start() + min * 7);
+        let mut q = QueueAccount::load(&mut data).unwrap();
+        q.add_item(&test_item(0), &[], &[], &[2u8; 192]).unwrap();
+        for i in 1..5u8 {
+            q.add_item(&test_item(i), &[], &[], &[]).unwrap();
+        }
+        q.remove_items_matching(|it| matches!(it.id[0], 0 | 2 | 3), |_| {});
+        assert_eq!(q.add_item(&test_item(10), &[], &[], &[]).unwrap(), 1);
+        assert_eq!(
+            q.add_item(&test_item(11), &[], &[], &[2u8; 192]).unwrap(),
+            0
+        );
     }
 }
