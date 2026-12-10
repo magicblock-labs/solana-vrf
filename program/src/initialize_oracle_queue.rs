@@ -1,5 +1,4 @@
 use solana_program::msg;
-use solana_vrf_api::loaders::is_empty_or_zeroed;
 use solana_vrf_api::prelude::*;
 const MAX_EXTRA_BYTES: usize = 10_240;
 
@@ -49,11 +48,24 @@ pub fn process_initialize_oracle_queue(accounts: &[AccountInfo<'_>], data: &[u8]
     let oracle_key_ref = oracle_key_bytes.as_ref();
 
     // Validate seeds
-    oracle_data_info.has_seeds(&[ORACLE_DATA, oracle_key_ref], &solana_vrf_api::ID)?;
+    oracle_data_info
+        .has_seeds(&[ORACLE_DATA, oracle_key_ref], &solana_vrf_api::ID)?
+        .as_account_mut::<Oracle>(&solana_vrf_api::ID)?;
     oracle_queue_info
         .is_writable()?
         .has_seeds(&[QUEUE, oracle_key_ref, &[args.index]], &solana_vrf_api::ID)?;
-    is_empty_or_zeroed(oracle_queue_info)?;
+    // Non-zero Queue discriminator is written on finalization (O(1) check).
+    if oracle_queue_info
+        .try_borrow_data()?
+        .iter()
+        .take(8)
+        .any(|&b| b != 0)
+    {
+        return Err(trace(
+            "Account already initialized",
+            ProgramError::AccountAlreadyInitialized,
+        ));
+    }
 
     // PDA creation or reallocation
     let seeds: &[&[u8]] = &[QUEUE, oracle_key_ref, &[args.index]];
