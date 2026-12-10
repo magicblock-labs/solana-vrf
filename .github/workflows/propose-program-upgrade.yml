@@ -42,13 +42,14 @@ jobs:
           ref: ${{ inputs.ref }}
           persist-credentials: false
 
-      - uses: magicblock-labs/.github/actions/squads-program-upgrade@f230947fd85afe668cbea20b94766252a278cc85
+      - uses: magicblock-labs/.github/actions/squads-program-upgrade@7a5f7a9846dbb925d61fe4c3f37fc1304f98e3cd
         with:
           rpc-url: ${{ secrets.RPC_URL }}
           proposer-keypair: ${{ secrets.SQUADS_PROPOSER_KEYPAIR }}
           multisig: ${{ vars.SQUADS_MULTISIG_PDA }}
           program-id: Vrf1RNUjXmQGjmQrQLvJHs9SNkvDJEsRVFPkfSQUwGz
           library-name: solana_vrf_program
-          solana-version: v3.1.13
+          arch: v3
+          solana-version: v4.4.2
           proposal-name: ${{ inputs.proposal_name }}
           dry-run: ${{ inputs.dry_run }}
