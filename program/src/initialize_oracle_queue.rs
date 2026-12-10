@@ -35,9 +35,15 @@ pub fn process_initialize_oracle_queue(accounts: &[AccountInfo<'_>], data: &[u8]
     let args = InitializeOracleQueue::try_from_bytes(data)?;
 
     // Destructure and validate accounts
-    let [signer_info, oracle_info, oracle_data_info, oracle_queue_info, system_program] = accounts
+    let [signer_info, oracle_info, oracle_data_info, oracle_queue_info, system_program, rest @ ..] =
+        accounts
     else {
         return Err(ProgramError::NotEnoughAccountKeys);
+    };
+    let allowed_program = match rest {
+        [] => None,
+        [allowed] if *allowed.key != Pubkey::default() => Some(*allowed.key),
+        _ => return Err(ProgramError::InvalidArgument),
     };
     signer_info.is_signer()?;
 
@@ -76,6 +82,9 @@ pub fn process_initialize_oracle_queue(accounts: &[AccountInfo<'_>], data: &[u8]
     // purge) well within the per-transaction compute budget.
     if args.target_size > MAX_QUEUE_ACCOUNT_SIZE {
         return Err(SolanaVrfError::QueueSizeTooLarge.into());
+    }
+    if allowed_program.is_some() && target_size < 8 + 16 + 32 {
+        return Err(ProgramError::AccountDataTooSmall);
     }
     let current_size = oracle_queue_info.data_len();
 
@@ -125,6 +134,11 @@ pub fn process_initialize_oracle_queue(accounts: &[AccountInfo<'_>], data: &[u8]
         let mut data = oracle_queue_info.data.borrow_mut();
         let disc = AccountDiscriminator::Queue.to_bytes();
         data[..8].copy_from_slice(&disc);
+        if let Some(allowed) = allowed_program {
+            let split = data.len() - 32;
+            data[split..].copy_from_slice(allowed.as_ref());
+            Queue::try_from_bytes_mut(&mut data)?.restricted = 1;
+        }
         let qacc = QueueAccount::load(&mut data)?;
         qacc.header.index = args.index;
     }

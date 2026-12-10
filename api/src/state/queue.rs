@@ -21,7 +21,9 @@ pub struct Queue {
     /// can be drained and closed. 0 = active. Reuses former padding, so
     /// existing (zeroed) accounts read as active.
     pub paused: u8,
-    pub _padding: [u8; 2],
+    /// 1 = dedicated: last 32 bytes store the sole allowed callback program.
+    pub restricted: u8,
+    pub _padding: u8,
 }
 
 /// Single queue entry. This is written into the variable region and
@@ -129,8 +131,8 @@ impl CompactAccountMeta {
 pub struct QueueAccount<'a> {
     /// Header, mapped on the first bytes after discriminator.
     pub header: &'a mut Queue,
-    /// Full account data including header and variable data.
     pub acc: &'a mut [u8],
+    pub allowed_program: Option<Pubkey>,
 }
 
 #[derive(Clone, Copy)]
@@ -178,12 +180,31 @@ impl<'a> QueueAccount<'a> {
             return Err(ProgramError::InvalidAccountData);
         }
         // Skip the 8-byte account discriminator.
-        let (_discriminator, body) = acc.split_at_mut(8);
+        let (_discriminator, mut body) = acc.split_at_mut(8);
 
         let header_size = size_of::<Queue>();
         if body.len() < header_size {
             return Err(ProgramError::InvalidAccountData);
         }
+
+        let restricted = bytemuck::try_from_bytes::<Queue>(&body[..header_size])
+            .map_err(|_| ProgramError::InvalidAccountData)?
+            .restricted;
+        let allowed_program = match restricted {
+            0 => None,
+            1 => {
+                let split = body
+                    .len()
+                    .checked_sub(32)
+                    .filter(|&s| s >= Self::items_start())
+                    .ok_or(ProgramError::InvalidAccountData)?;
+                let key = Pubkey::try_from(&body[split..])
+                    .map_err(|_| ProgramError::InvalidAccountData)?;
+                body = &mut body[..split];
+                Some(key)
+            }
+            _ => return Err(ProgramError::InvalidAccountData),
+        };
 
         let (header_bytes, _rest) = body.split_at_mut(header_size);
         // Validate alignment and size using a safe checked conversion first
@@ -198,7 +219,11 @@ impl<'a> QueueAccount<'a> {
             header.cursor = Self::items_start() as u32;
         }
 
-        Ok(Self { header, acc: body })
+        Ok(Self {
+            header,
+            acc: body,
+            allowed_program,
+        })
     }
 
     #[inline]
@@ -1007,5 +1032,23 @@ mod tests {
             q.add_item(&test_item(11), &[], &[], &[2u8; 192]).unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn dedicated_queue_protects_trailing_allowed_program() {
+        let prog = Pubkey::new_from_array([42; 32]);
+        let mut data = queue_buf(8 + QueueAccount::items_start() + size_of::<QueueItem>() + 32);
+        let split = data.len() - 32;
+        data[split..].copy_from_slice(prog.as_ref());
+        Queue::try_from_bytes_mut(&mut data).unwrap().restricted = 1;
+
+        let mut queue = QueueAccount::load(&mut data).unwrap();
+        assert_eq!(queue.allowed_program, Some(prog));
+        queue.add_item(&test_item(1), &[], &[], &[]).unwrap();
+        assert_eq!(
+            queue.add_item(&test_item(2), &[], &[], &[]),
+            Err(ProgramError::AccountDataTooSmall)
+        );
+        assert_eq!(&data[split..], prog.as_ref());
     }
 }

@@ -78,7 +78,8 @@
       "name": "initializeOracleQueue",
       "docs": [
         "Create an oracle queue PDA. Repeated in one transaction to allocate in",
-        "10240-byte chunks up to targetSize (capped at MAX_QUEUE_ACCOUNT_SIZE, 512 KiB)."
+        "10240-byte chunks up to targetSize (capped at MAX_QUEUE_ACCOUNT_SIZE, 512 KiB).",
+        "Pass an optional 6th read-only account (allowedProgram) to create a dedicated queue."
       ],
       "discriminator": [2, 0, 0, 0, 0, 0, 0, 0],
       "accounts": [
