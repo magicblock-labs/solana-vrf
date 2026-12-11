@@ -59,7 +59,20 @@ pub fn process_delegate_oracle_queue(accounts: &[AccountInfo<'_>], data: &[u8]) 
         let data = oracle_queue_info.try_borrow_data()?;
         let queue = Queue::try_from_bytes(&data)?;
         let variable_region_start = 8 + core::mem::size_of::<Queue>();
-        if queue.item_count != 0 || data[variable_region_start..].iter().any(|&b| b != 0) {
+        let variable_region_end = match queue.restricted {
+            0 => data.len(),
+            1 => data
+                .len()
+                .checked_sub(32)
+                .filter(|&end| end >= variable_region_start)
+                .ok_or(ProgramError::InvalidAccountData)?,
+            _ => return Err(ProgramError::InvalidAccountData),
+        };
+        if queue.item_count != 0
+            || data[variable_region_start..variable_region_end]
+                .iter()
+                .any(|&b| b != 0)
+        {
             return Err(SolanaVrfError::QueueAlreadyInUse.into());
         }
     }

@@ -97,6 +97,22 @@ pub fn initialize_oracle_queue(
     ixs
 }
 
+/// Same as [`initialize_oracle_queue`], restricted to a single callback program.
+pub fn initialize_dedicated_oracle_queue(
+    signer: Pubkey,
+    identity: Pubkey,
+    index: u8,
+    bytes_to_allocate: Option<u32>,
+    allowed_program: Pubkey,
+) -> Vec<Instruction> {
+    let mut ixs = initialize_oracle_queue(signer, identity, index, bytes_to_allocate);
+    let meta = AccountMeta::new_readonly(allowed_program, false);
+    for ix in &mut ixs {
+        ix.accounts.push(meta.clone());
+    }
+    ixs
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn provide_randomness(
     oracle_identity: Pubkey,

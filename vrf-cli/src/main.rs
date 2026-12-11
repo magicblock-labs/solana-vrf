@@ -65,6 +65,10 @@ enum Commands {
         /// Bytes to allocate
         #[arg(short, long)]
         bytes_to_allocate: Option<u32>,
+
+        /// Restrict queue to a single callback program ID
+        #[arg(long)]
+        allowed_program: Option<String>,
     },
 
     /// Delegate an oracle queue
@@ -134,13 +138,28 @@ async fn main() -> Result<()> {
             identity,
             index,
             bytes_to_allocate,
+            allowed_program,
         } => {
             let identity = Pubkey::from_str(identity)?;
             println!("Initializing oracle queue for identity: {identity} with index: {index}");
             let queue = oracle_queue_pda(&identity, *index).0;
             let target = bytes_to_allocate.unwrap_or(9500) as usize;
-            let mut ixs =
-                initialize_oracle_queue(signer.pubkey(), identity, *index, *bytes_to_allocate);
+            let allowed = allowed_program
+                .as_deref()
+                .map(Pubkey::from_str)
+                .transpose()?;
+            let mut ixs = match allowed {
+                Some(p) => initialize_dedicated_oracle_queue(
+                    signer.pubkey(),
+                    identity,
+                    *index,
+                    *bytes_to_allocate,
+                    p,
+                ),
+                None => {
+                    initialize_oracle_queue(signer.pubkey(), identity, *index, *bytes_to_allocate)
+                }
+            };
             if let Some(account) = rpc_client
                 .get_account_with_commitment(&queue, CommitmentConfig::confirmed())?
                 .value
@@ -155,7 +174,7 @@ async fn main() -> Result<()> {
                 step_offset = ixs.len().saturating_sub(remaining);
                 ixs.truncate(remaining);
             }
-            expected_queue = Some((queue, target));
+            expected_queue = Some((queue, target, allowed));
             ixs
         }
         Commands::DelegateOracleQueue { queue } => {
@@ -228,13 +247,15 @@ async fn main() -> Result<()> {
         println!("Transaction signature: {signature}");
     }
 
-    if let Some((queue, target_size)) = expected_queue {
-        let account = rpc_client.get_account(&queue)?;
-        Queue::try_from_bytes(&account.data)?;
-        if account.data.len() != target_size {
+    if let Some((queue, target_size, expected_allowed)) = expected_queue {
+        let mut data = rpc_client.get_account(&queue)?.data;
+        let len = data.len();
+        let qacc = QueueAccount::load(&mut data)?;
+        if len != target_size || qacc.allowed_program != expected_allowed {
             anyhow::bail!(
-                "Oracle queue {queue} size mismatch: expected {target_size}, got {}",
-                account.data.len()
+                "Oracle queue {queue} mismatch: size {len}/{target_size}, allowed {:?}/{:?}",
+                qacc.allowed_program,
+                expected_allowed
             );
         }
     }

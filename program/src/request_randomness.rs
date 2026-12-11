@@ -91,6 +91,12 @@ pub fn process_request_randomness(
             return Err(ProgramError::from(SolanaVrfError::QueuePaused));
         }
 
+        if let Some(allowed) = queue_acc.allowed_program {
+            if args.callback_program_id != allowed {
+                return Err(ProgramError::from(SolanaVrfError::Unauthorized));
+            }
+        }
+
         // Optionally validate discriminator length to 8 bytes max (borsh Vec allows larger, but callbacks typically use 8)
         if args.callback_discriminator.len() > 8 {
             return Err(ProgramError::from(SolanaVrfError::ArgumentSizeTooLarge));
